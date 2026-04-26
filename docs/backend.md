@@ -82,7 +82,7 @@ backend/
 │   │   ├── openai_client.py
 │   │   └── security.py     # Clerk JWKS JWT validation
 │   ├── database/
-│   │   ├── models.py    # ORM table definitions: User, Case, AgentStep
+│   │   ├── models.py    # ORM table definitions: User, Case, AgentStep, ChatMessage
 │   │   └── session.py   # engine, session factory, get_db, init_db
 │   ├── schemas/
 │   │   ├── ai_schemas.py   # Pydantic shapes for AI agent inputs/outputs
@@ -92,19 +92,25 @@ backend/
 │   │   ├── strategy.py     # GPT-4o: map facts to Kenyan law + arguments
 │   │   ├── drafting.py     # GPT-4o: produce formal markdown brief
 │   │   ├── qa.py           # GPT-4o-mini: hallucination + logic audit
+│   │   ├── chat.py         # GPT-4o: token-streaming conversational follow-up
 │   │   └── orchestrator.py # runs all 5 steps, streams SSE, saves to DB
 │   ├── api/
 │   │   ├── dependencies.py  # get_current_user — Clerk JWT + dev X-User-Id fallback
 │   │   ├── routes_analyze.py
 │   │   ├── routes_auth.py
-│   │   └── routes_cases.py
+│   │   ├── routes_cases.py
+│   │   └── routes_chat.py   # GET + POST /cases/{id}/chat
+│   ├── serializers/
+│   │   ├── cases.py         # case listing / detail / delete queries
+│   │   └── chat.py          # chat message fetch with ownership check
 │   └── rag/
-│       ├── retriever.py     # embed + Chroma similarity search
+│       ├── retriever.py     # embed + Pinecone similarity search
 │       ├── vector_store.py
 │       └── ingestion.py
 └── tests/
     ├── conftest.py          # fixtures, mock agent data, helpers
     ├── test_analyze.py      # 45 tests — analyze SSE, validation, DELETE, etc.
+    ├── test_chat.py         # 22 tests — chat GET/POST, streaming, persistence
     ├── test_history.py      # 26 tests — listing, isolation, detail
     ├── test_health.py       # 3 tests
     ├── test_me.py           # 5 tests
@@ -222,7 +228,45 @@ Returns `404` if the case doesn't exist **or** belongs to a different user.
 
 ### `DELETE /api/v1/cases/{case_id}`
 
-Deletes the case and its `agent_steps` for the authenticated user. Returns **404** if the case is missing or not owned by the caller.
+Deletes the case, its `agent_steps`, and all `chat_messages` for the authenticated user. Returns **404** if the case is missing or not owned by the caller.
+
+---
+
+### `GET /api/v1/cases/{case_id}/chat`
+
+Returns the full chat message history for a case in chronological order.
+
+Returns **404** if the case doesn't exist or belongs to a different user.
+
+**Response:**
+```json
+[
+  { "id": "...", "role": "user",      "content": "What is the limitation period?", "created_at": "..." },
+  { "id": "...", "role": "assistant", "content": "The limitation period is 6 years under the Limitation of Actions Act.", "created_at": "..." }
+]
+```
+
+---
+
+### `POST /api/v1/cases/{case_id}/chat`
+
+Sends a follow-up question and streams the assistant's reply token-by-token as SSE. Both the user message and the complete assistant reply are saved to the database before the stream closes.
+
+**Content-Type:** `application/json`
+
+**Body:**
+```json
+{ "content": "What is the limitation period for this contract claim?" }
+```
+
+**Validation:**
+- `content` must be non-blank and at most **8,000 characters**.
+
+**Returns:** `text/event-stream` — see [Chat SSE Format](#chat-sse-format) below.
+
+**Error responses:**
+- **404** — case not found or belongs to a different user
+- **422** — case status is not `COMPLETED`, or `content` fails validation
 
 ---
 
@@ -289,6 +333,59 @@ Older documentation described per-step `running` / `completed` JSON with `data` 
 
 ---
 
+### Chat SSE Format
+
+`POST /api/v1/cases/{case_id}/chat` uses the same `data: <json>\n\n` framing. Event types:
+
+#### `chat_token`
+
+One event per streamed token from the model. Accumulate `content` on the client to build the reply in real time.
+
+```json
+{ "type": "chat_token", "content": "The limitation period " }
+```
+
+#### `chat_complete`
+
+Signals that the model has finished generating. Emitted before the database write.
+
+```json
+{ "type": "chat_complete" }
+```
+
+#### `chat_saved`
+
+Emitted after both messages (user + assistant) have been persisted. The `message_id` is the database ID of the saved assistant message.
+
+```json
+{ "type": "chat_saved", "message_id": "a1b2c3d4-..." }
+```
+
+#### `error`
+
+Same shape as the pipeline error event.
+
+```json
+{ "type": "error", "detail": "Case not found" }
+```
+
+#### Example sequence
+
+```
+data: {"type":"chat_token","content":"The limitation period "}
+
+data: {"type":"chat_token","content":"is 6 years under the "}
+
+data: {"type":"chat_token","content":"Limitation of Actions Act."}
+
+data: {"type":"chat_complete"}
+
+data: {"type":"chat_saved","message_id":"a1b2c3d4-..."}
+
+```
+
+---
+
 ## 5. Database Schema
 
 Three tables. Status values are uppercase strings throughout.
@@ -326,6 +423,17 @@ One row per pipeline stage (`step_index` 0–4). A finished run has five rows; i
 | `step_index` | int | `0` through `4` |
 | `status` | string | `PROCESSING` → `COMPLETED` or `FAILED` |
 | `result` | JSON | Structured agent output (or error metadata) for the step |
+
+### `chat_messages`
+One row per user or assistant message in a post-brief conversation. Messages are ordered by `created_at`. Deleted automatically when the parent case is deleted.
+
+| Column | Type | Notes |
+|--------|------|-------|
+| `id` | UUID string | Primary key |
+| `case_id` | UUID string | FK → `cases.id` |
+| `role` | string | `"user"` or `"assistant"` |
+| `content` | text | Full message text |
+| `created_at` | timestamp with tz | |
 
 ---
 
@@ -374,6 +482,18 @@ merged case text (case_text + optional file excerpt)
 - **Drafting:** instructed to produce formal Kenyan High Court language, output raw markdown (not JSON)
 - **QA:** instructed to cross-reference draft against source facts, flag anything not grounded
 
+### Chat Agent (`agents/chat.py`)
+
+A separate agent outside the fixed pipeline — invoked on demand via `POST /api/v1/cases/{id}/chat`. It:
+
+1. Builds a context block from all stored pipeline step results (extraction facts, strategy, drafted brief, QA notes).
+2. Injects prior chat turns as alternating `user`/`assistant` messages so the model has full conversation history.
+3. Calls `client.chat.completions.create(..., stream=True)` and yields each token as a `chat_token` SSE event.
+
+**Model:** `settings.model` (`gpt-4o` by default) — same quality as drafting and strategy.  
+**Token limit:** `settings.chat_max_tokens` (default `1024`, overridable via `CHAT_MAX_TOKENS` env var).  
+**Temperature:** `0.3` — allows natural conversational prose while staying grounded in the brief.
+
 ---
 
 ## 7. Integration Guide
@@ -407,13 +527,22 @@ Schema is still created via `init_db()` / `create_all` in development; for produ
 
 The shipped client uses **`FormData`** + **`fetch`** + a **`ReadableStream`** reader (not `EventSource`). See **`frontend/src/lib/api.ts`** — `postAnalyzeStream`.
 
-**SSE payload types** (parse each `data:` JSON line):
+**Pipeline SSE payload types** (parse each `data:` JSON line):
 
 | `type` | Fields | UI action |
 |--------|--------|-----------|
 | `markdown_section` | `section_id`, `heading`, `markdown` | Append/render Markdown for that section. |
 | `complete` | `case_id` | Navigate to `/dashboard/scans/{case_id}` (or your detail route). |
 | `error` | `detail` | Show error toast / inline message. |
+
+**Chat SSE payload types** (`POST /api/v1/cases/{id}/chat`):
+
+| `type` | Fields | UI action |
+|--------|--------|-----------|
+| `chat_token` | `content` | Append token to the streaming assistant bubble. |
+| `chat_complete` | — | Model has finished; assistant bubble is complete. |
+| `chat_saved` | `message_id` | Both messages persisted; replace optimistic bubble with saved ID. |
+| `error` | `detail` | Show inline error. |
 
 **REST history:** list/detail responses include `title`, `raw_input`, `status`, `created_at`, and embedded `steps[].result` JSON (structured agent outputs — not the SSE Markdown strings).
 
@@ -482,6 +611,7 @@ All read from `backend/.env`. Copy **`backend/.env.example`** as a starting poin
 | `APP_ENV` | No | `development` | `production` enables JSON structlog output |
 | `LOG_LEVEL` | No | `INFO` | Logging verbosity |
 | `AGENT_STEP_TIMEOUT_SECONDS` | No | `120` | Wall-clock timeout per agent step |
+| `CHAT_MAX_TOKENS` | No | `1024` | Max completion tokens for chat replies |
 | `LANGFUSE_PUBLIC_KEY` | No | `""` | Langfuse public key — enables LLM tracing when set |
 | `LANGFUSE_SECRET_KEY` | No | `""` | Langfuse secret key |
 | `LANGFUSE_HOST` | No | `https://cloud.langfuse.com` | Langfuse instance URL |

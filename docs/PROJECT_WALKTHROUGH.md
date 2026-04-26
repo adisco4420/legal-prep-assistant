@@ -2,7 +2,7 @@
 
 > **Who this is for:** A beginner who wants to understand every part of this project in depth — what each file does, why it was built that way, how data flows from a user typing a case description to a finished legal brief appearing on screen, and what design decisions were made and why.
 
-**Doc maintenance (2026-04-22):** Test counts match `uv run pytest tests/ -q` (**143** passed) and `pytest tests/ --collect-only -q`. Per‑file totals: `test_health` 3, `test_me` 5, `test_schemas` 26, `test_rag` 38, `test_analyze` 45, `test_history` 26. Audit trail: [`docs/DOCUMENTATION_AUDIT_LOG.md`](./DOCUMENTATION_AUDIT_LOG.md).
+**Doc maintenance (2026-04-26):** Test counts match `uv run pytest tests/ -q` (**175** passed). Per‑file totals: `test_health` 3, `test_me` 5, `test_schemas` 26, `test_rag` 38, `test_analyze` 45, `test_history` 26, `test_chat` 22 (post-brief chat feature). Audit trail: [`docs/DOCUMENTATION_AUDIT_LOG.md`](./DOCUMENTATION_AUDIT_LOG.md).
 
 ---
 
@@ -25,6 +25,7 @@
    - 6.2 [Analyze Route: `api/routes_analyze.py`](#62-analyze-route-apiroutes_analyzepy)
    - 6.3 [Cases Route: `api/routes_cases.py`](#63-cases-route-apiroutes_casespy)
    - 6.4 [Auth Route: `api/routes_auth.py`](#64-auth-route-apiroutes_authpy)
+   - 6.5 [Chat Route: `api/routes_chat.py`](#65-chat-route-apiroutes_chatpy)
 7. [Data Schemas — The Contracts](#7-data-schemas--the-contracts)
    - 7.1 [AI Schemas: `schemas/ai_schemas.py`](#71-ai-schemas-schemasai_schemaspy)
    - 7.2 [API Schemas: `schemas/api_schemas.py`](#72-api-schemas-schemasapi_schemaspy)
@@ -484,7 +485,20 @@ class AgentStep(Base):
     result = Column(JSON, nullable=True)         # the structured output
 ```
 
-**Why three tables?** A `Case` is "parent" data — who submitted it, what the raw text was, what the overall status is. Each `AgentStep` is a child record representing one agent's work within that case. This separation means you can see exactly which agent succeeded and which failed, and retrieve the detailed output of any individual step for the history view.
+**`chat_messages` table:**
+```python
+class ChatMessage(Base):
+    __tablename__ = "chat_messages"
+    id = Column(UUID, primary_key=True, default=uuid.uuid4)
+    case_id = Column(UUID, ForeignKey("cases.id"), nullable=False)
+    role = Column(String, nullable=False)    # "user" or "assistant"
+    content = Column(Text, nullable=False)   # full message text
+    created_at = Column(DateTime, default=datetime.utcnow)
+```
+
+**Why four tables?** The three original tables handle case storage and pipeline output. `chat_messages` is a separate child table so that every conversational turn can be stored, retrieved in order, and passed back to the model as history on the next turn — without cluttering the `cases` or `agent_steps` tables. When a case is deleted, its chat messages are deleted first (in `serializers/cases.py`) to avoid orphaned rows and satisfy the PostgreSQL FK constraint.
+
+**Why three (original) tables?** A `Case` is "parent" data — who submitted it, what the raw text was, what the overall status is. Each `AgentStep` is a child record representing one agent's work within that case. This separation means you can see exactly which agent succeeded and which failed, and retrieve the detailed output of any individual step for the history view.
 
 **Why UUID primary keys instead of integers?** Integers are sequential and predictable — if you know case ID 42 exists, you might guess case ID 43 also exists. UUIDs are random 128-bit values, making it much harder to enumerate other users' data.
 
@@ -613,6 +627,26 @@ All three are protected by `Depends(get_current_user)` — you can only see and 
 **File:** [backend/src/api/routes_auth.py](../backend/src/api/routes_auth.py)
 
 A minimal route that just returns the current user's ID (and optional email). Used by the frontend to confirm the user is authenticated and get their identity.
+
+---
+
+### 6.5 Chat Route: `api/routes_chat.py`
+
+**File:** [backend/src/api/routes_chat.py](../backend/src/api/routes_chat.py)
+
+Provides two endpoints that power the post-brief conversational interface:
+
+- **`GET /api/v1/cases/{case_id}/chat`** — Returns all saved messages for a case in chronological order. Returns `404` if the case doesn't exist or belongs to a different user.
+
+- **`POST /api/v1/cases/{case_id}/chat`** — Accepts a user question (JSON body `{"content": "..."}`), saves the user message, streams the assistant reply token-by-token as SSE, then saves the assembled assistant reply. Returns `422` if the case status is not `COMPLETED` (chat requires a finished brief to reason about).
+
+The POST handler uses an inner async generator `_stream()` that:
+1. Iterates over `run_chat_agent()` and forwards each SSE chunk to the client.
+2. Accumulates `chat_token` content into a list.
+3. After the generator is exhausted, saves the assembled assistant message to the database.
+4. Emits a final `chat_saved` event with the new message's ID.
+
+**Why save the user message before streaming starts?** If the client disconnects mid-stream, the user message is already persisted so the conversation history remains consistent.
 
 ---
 
@@ -1192,6 +1226,35 @@ async def fetch_cases_for_user(
 
 ---
 
+### `serializers/chat.py`
+
+**File:** [backend/src/serializers/chat.py](../backend/src/serializers/chat.py)
+
+```python
+async def fetch_messages_for_case(
+    db: AsyncSession,
+    *,
+    user_id: str,
+    case_id: str,
+) -> list[ChatMessage] | None:
+    # Ownership check first — returns None if case not owned by this user
+    owns = await db.execute(
+        select(Case.id).where(Case.id == case_id, Case.user_id == user_id)
+    )
+    if owns.scalar_one_or_none() is None:
+        return None
+    result = await db.execute(
+        select(ChatMessage)
+        .where(ChatMessage.case_id == case_id)
+        .order_by(ChatMessage.created_at)
+    )
+    return list(result.scalars().all())
+```
+
+**Why return `None` vs an empty list?** `None` means "the case doesn't exist or doesn't belong to you" → route returns `404`. An empty list means "the case exists but has no messages yet" → route returns `200 []`. This distinction lets the route communicate the correct HTTP status without needing a separate ownership query in the route layer.
+
+---
+
 ## 13. The Frontend — Next.js Application
 
 ### What is Next.js App Router?
@@ -1515,6 +1578,22 @@ async def collect_sse(response) -> list[dict]:
 ```
 
 This reads the entire SSE stream from a test response and returns all events as a list. Tests can then assert on specific events.
+
+### `tests/test_chat.py` (**22** tests)
+
+**File:** [backend/tests/test_chat.py](../backend/tests/test_chat.py)
+
+Tests for the post-brief chat feature. Uses a `mock_chat_agent` fixture that patches `src.api.routes_chat.run_chat_agent` with an async generator yielding three fixed tokens — zero API cost, runs instantly.
+
+Coverage:
+- **GET** — empty list for new case; `404` for unknown case; `404` for cross-user access
+- **POST validation** — blank content, >8000 chars, missing field → `422`
+- **POST access control** — `404` for unknown case; `404` cross-user; `422` for non-`COMPLETED` case
+- **SSE streaming** — token events emitted; content assembles to full reply; ends with `chat_saved`
+- **Persistence** — user message saved; assistant message saved with correct content; 2 messages per turn; all required fields present; roles are `user`/`assistant`
+- **Multi-turn** — 2 questions → 4 messages; chronological ordering
+- **User isolation** — User B's messages don't appear in User A's history
+- **DELETE regression** — deleting a case removes its chat messages (no orphaned rows)
 
 ### `tests/test_analyze.py` (summary)
 

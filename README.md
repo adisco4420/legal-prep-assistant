@@ -6,7 +6,7 @@
 [![Clerk](https://img.shields.io/badge/Clerk-Auth%20%26%20Billing-6C47FF?logo=clerk&logoColor=white)](https://clerk.com)
 [![ChromaDB](https://img.shields.io/badge/ChromaDB-Vector%20Store-E85D04?logo=databricks&logoColor=white)](https://www.trychroma.com)
 [![OpenRouter](https://img.shields.io/badge/OpenRouter-supported-8B5CF6)](https://openrouter.ai)
-[![Tests](https://img.shields.io/badge/tests-143%20passing-22C55E?logo=pytest&logoColor=white)](./backend/tests)
+[![Tests](https://img.shields.io/badge/tests-175%20passing-22C55E?logo=pytest&logoColor=white)](./backend/tests)
 [![Backend CI](https://github.com/Andela-AI-Engineering-Bootcamp/litigation-prep-assistant/actions/workflows/backend-deploy.yml/badge.svg)](https://github.com/Andela-AI-Engineering-Bootcamp/litigation-prep-assistant/actions/workflows/backend-deploy.yml)
 [![Frontend CI](https://github.com/Andela-AI-Engineering-Bootcamp/litigation-prep-assistant/actions/workflows/frontend-deploy.yml/badge.svg)](https://github.com/Andela-AI-Engineering-Bootcamp/litigation-prep-assistant/actions/workflows/frontend-deploy.yml)
 [![AWS App Runner](https://img.shields.io/badge/Frontend-AWS%20App%20Runner-FF9900?logo=amazonaws&logoColor=white)](https://aws.amazon.com/apprunner/)
@@ -115,6 +115,7 @@ The backend orchestrates four agents sequentially. As each agent completes, the 
 - **Offline evaluation harness** -- golden test cases for schema regression and an LLM-as-judge script that scores pipeline output on completeness, factual grounding, and actionability
 - **Provider flexibility** -- `OPENAI_API_KEY` and `OPENROUTER_API_KEY` are supported; OpenAI takes priority when both are set, so switching providers requires only an env change
 - **Auth & billing** -- Clerk handles sign-in, route protection, and subscription gating; JWKS validation runs server-side with a 5-minute cache
+- **Post-brief chat** -- after a brief is generated, lawyers can ask follow-up questions in a persistent conversation; the chat agent builds context from all five pipeline step results, injects prior turns as conversation history, and streams token-by-token replies via SSE; messages are saved to the database and survive page refreshes
 - **History** -- every analysis is persisted in the database with all five agent step results attached, retrievable from the dashboard
 - **Monorepo** -- frontend, backend, infra, data, and docs live in one repo with clean domain boundaries
 
@@ -160,12 +161,14 @@ litigation-prep-assistant/
 │   │   │   ├── strategy.py                 # RAG-augmented legal analysis
 │   │   │   ├── drafting.py                 # High Court brief in Markdown
 │   │   │   ├── qa.py                       # hallucination + logic audit
+│   │   │   ├── chat.py                     # token-streaming post-brief chat agent
 │   │   │   ├── format_markdown.py          # agent output -> Markdown body
 │   │   │   └── prompts/                    # versioned prompt modules
 │   │   ├── api/
 │   │   │   ├── dependencies.py             # Clerk JWT auth dependency
 │   │   │   ├── routes_analyze.py           # POST /analyze -> SSE StreamingResponse
 │   │   │   ├── routes_cases.py             # GET/DELETE /cases, GET /cases/{id}
+│   │   │   ├── routes_chat.py              # GET/POST /cases/{id}/chat
 │   │   │   └── routes_auth.py              # GET /me
 │   │   ├── core/
 │   │   │   ├── config.py                   # pydantic-settings: env -> typed config
@@ -187,6 +190,7 @@ litigation-prep-assistant/
 │   └── tests/
 │       ├── conftest.py                     # shared fixtures, mock agent outputs, SSE helpers
 │       ├── test_analyze.py                 # SSE pipeline, input validation, error handling, DELETE
+│       ├── test_chat.py                    # chat GET/POST, streaming, persistence, isolation
 │       ├── test_history.py                 # case listing, user isolation, step detail
 │       ├── test_rag.py                     # chunk_text, rag_retrieve, ingest_documents, integration
 │       ├── test_schemas.py                 # AI Pydantic schema unit tests
@@ -305,7 +309,7 @@ The backend test suite uses `pytest` with async support. All agents, the LLM, an
 
 ```bash
 cd backend
-uv run pytest             # run all 143 tests
+uv run pytest             # run all 175 tests
 uv run pytest -v          # verbose -- show each test name
 uv run pytest -x          # stop on first failure
 uv run pytest --tb=short  # concise failure tracebacks
@@ -318,8 +322,9 @@ uv run pytest --tb=short  # concise failure tracebacks
 | `tests/test_health.py` | `GET /health` liveness check |
 | `tests/test_me.py` | `GET /api/v1/me` user identity endpoint |
 | `tests/test_analyze.py` | `POST /api/v1/analyze` -- SSE pipeline, input validation, section ordering, error handling, per-agent DB persistence, `DELETE /api/v1/cases/{id}` |
+| `tests/test_chat.py` | `GET/POST /api/v1/cases/{id}/chat` -- streaming, persistence, message roles, multi-turn, user isolation, DELETE cascade |
 | `tests/test_history.py` | `GET /api/v1/cases` + `GET /api/v1/cases/{id}` -- history listing, user isolation, step detail retrieval |
-| `tests/test_rag.py` | `chunk_text` unit tests, `rag_retrieve` mocked retrieval, `ingest_documents` mocked embedding + Chroma, pipeline integration |
+| `tests/test_rag.py` | `chunk_text` unit tests, `rag_retrieve` mocked retrieval, `ingest_documents` mocked embedding + Pinecone, pipeline integration |
 | `tests/test_schemas.py` | AI Pydantic schema unit tests -- model validation and serialization |
 
 Run with coverage:
@@ -407,7 +412,9 @@ cat app.log | jq -r 'select(.event == "llm_call_complete") | [.agent, .duration_
 | `POST` | `/api/v1/analyze` | Clerk JWT | Multipart form (`title`, `case_text`, optional `case_file`); returns SSE stream |
 | `GET` | `/api/v1/cases` | Clerk JWT | Lists all past analyses for the user (optional `?q=` title filter) |
 | `GET` | `/api/v1/cases/{id}` | Clerk JWT | Returns full case result and all agent steps |
-| `DELETE` | `/api/v1/cases/{id}` | Clerk JWT | Deletes a case and its agent steps |
+| `DELETE` | `/api/v1/cases/{id}` | Clerk JWT | Deletes a case, its agent steps, and all chat messages |
+| `GET` | `/api/v1/cases/{id}/chat` | Clerk JWT | Returns saved chat messages for a case in chronological order |
+| `POST` | `/api/v1/cases/{id}/chat` | Clerk JWT | JSON body `{"content": "..."}` (max 8,000 chars); streams token-by-token reply as SSE; only available for `COMPLETED` cases |
 
 ### SSE stream format (`POST /api/v1/analyze`)
 
@@ -421,6 +428,15 @@ Each line has the form `data: <json>\n\n`. Three event types are emitted:
 { "type": "markdown_section", "section_id": "qa",            "heading": "Quality review",      "markdown": "..." }
 { "type": "complete", "case_id": "<uuid>" }
 { "type": "error",    "detail": "<message>" }
+```
+
+### SSE stream format (`POST /api/v1/cases/{id}/chat`)
+
+```json
+{ "type": "chat_token",    "content": "The limitation period " }
+{ "type": "chat_complete" }
+{ "type": "chat_saved",    "message_id": "<uuid>" }
+{ "type": "error",         "detail": "<message>" }
 ```
 
 ---
@@ -450,6 +466,8 @@ All LLM calls use OpenAI `gpt-4o` (or the equivalent model on OpenRouter). Embed
 | **Total per run** | | **~10,920** | **~2,980** | **~$0.057** |
 
 > Prices based on OpenAI public pricing as of Q2 2025: gpt-4o at $2.50/1M input tokens and $10.00/1M output tokens; text-embedding-3-small at $0.02/1M tokens. Actual costs vary with case length and model updates.
+
+Each **post-brief chat** turn sends the full case context (~5,000–8,000 tokens) plus conversation history as input, with replies capped at 1,024 output tokens (`CHAT_MAX_TOKENS`). Estimated cost per chat turn: **~$0.023–$0.030** depending on context size.
 
 ### Cost controls
 
