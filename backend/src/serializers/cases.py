@@ -2,7 +2,7 @@ from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from src.database.models import AgentStep, Case
+from src.database.models import AgentStep, Case, ChatMessage
 
 
 async def fetch_cases_for_user(
@@ -42,6 +42,7 @@ async def delete_case_for_user(
     exists = await db.execute(select(Case.id).where(Case.id == case_id, Case.user_id == user_id))
     if exists.scalar_one_or_none() is None:
         return False
+    await db.execute(delete(ChatMessage).where(ChatMessage.case_id == case_id))
     await db.execute(delete(AgentStep).where(AgentStep.case_id == case_id))
     await db.execute(delete(Case).where(Case.id == case_id, Case.user_id == user_id))
     await db.commit()

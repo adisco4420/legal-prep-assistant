@@ -38,5 +38,26 @@ export function useApiClient() {
     [getToken, uid],
   );
 
-  return { isLoaded, getCases, deleteCase, getCase, postAnalyzeStream };
+  const getChatMessages = useCallback(
+    (caseId: string) =>
+      getToken().then((token) => api.getChatMessages(caseId, uid, token)),
+    [getToken, uid],
+  );
+
+  const postChatMessage = useCallback(
+    (
+      caseId: string,
+      content: string,
+      signal: AbortSignal,
+      onToken: (chunk: string) => void,
+      onSaved: (messageId: string) => void,
+      onError: (message: string) => void,
+    ) =>
+      getToken().then((token) =>
+        api.postChatMessage(caseId, content, uid, token, signal, onToken, onSaved, onError),
+      ),
+    [getToken, uid],
+  );
+
+  return { isLoaded, getCases, deleteCase, getCase, postAnalyzeStream, getChatMessages, postChatMessage };
 }

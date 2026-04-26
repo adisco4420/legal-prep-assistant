@@ -8,6 +8,7 @@ import {
   PipelineMarkdownPanel,
   type MarkdownSection,
 } from "@/components/pipeline-markdown-panel";
+import { ChatPanel } from "@/components/chat/chat-panel";
 import { STEP_HEADINGS, stepResultToMarkdown } from "@/lib/agent-step-markdown";
 import { type HistoryDetail } from "@/lib/api";
 import { useApiClient } from "@/lib/useApiClient";
@@ -82,44 +83,50 @@ export default function ScanDetailPage() {
       ) : error ? (
         <p className="text-red-600 dark:text-red-400">{error}</p>
       ) : detail ? (
-        <div className="grid min-h-0 w-full flex-1 grid-cols-1 gap-6 lg:grid-cols-2 lg:gap-8">
-          <div className="flex min-h-0 min-w-0 flex-col gap-6 overflow-y-auto pr-1 lg:max-h-[calc(100svh-10rem)]">
-            <section className="rounded-xl border border-gray-200 bg-white p-4 shadow-sm dark:border-gray-700 dark:bg-gray-900">
-              <h2 className="mb-3 text-sm font-semibold uppercase tracking-wide text-gray-500 dark:text-gray-400">
-                Metadata
-              </h2>
-              <p className="text-sm text-gray-600 dark:text-gray-400">
-                {new Date(detail.created_at).toLocaleString()}
-              </p>
-              <p className="mt-1 text-sm font-medium text-gray-900 dark:text-gray-100">
-                Status: {detail.status}
-              </p>
-            </section>
+        <>
+          <div className="grid min-h-0 w-full flex-1 grid-cols-1 gap-6 lg:grid-cols-2 lg:gap-8">
+            <div className="flex min-h-0 min-w-0 flex-col gap-6 overflow-y-auto pr-1 lg:max-h-[calc(100svh-10rem)]">
+              <section className="rounded-xl border border-gray-200 bg-white p-4 shadow-sm dark:border-gray-700 dark:bg-gray-900">
+                <h2 className="mb-3 text-sm font-semibold uppercase tracking-wide text-gray-500 dark:text-gray-400">
+                  Metadata
+                </h2>
+                <p className="text-sm text-gray-600 dark:text-gray-400">
+                  {new Date(detail.created_at).toLocaleString()}
+                </p>
+                <p className="mt-1 text-sm font-medium text-gray-900 dark:text-gray-100">
+                  Status: {detail.status}
+                </p>
+              </section>
 
-            <section className="flex min-h-0 flex-1 flex-col rounded-xl border border-gray-200 bg-white p-4 shadow-sm dark:border-gray-700 dark:bg-gray-900">
-              <h2 className="mb-3 text-sm font-semibold uppercase tracking-wide text-gray-500 dark:text-gray-400">
-                Raw input
-              </h2>
-              <p className="min-h-[120px] flex-1 whitespace-pre-wrap text-sm text-gray-800 dark:text-gray-200">
-                {detail.raw_input}
-              </p>
+              <section className="flex min-h-0 flex-1 flex-col rounded-xl border border-gray-200 bg-white p-4 shadow-sm dark:border-gray-700 dark:bg-gray-900">
+                <h2 className="mb-3 text-sm font-semibold uppercase tracking-wide text-gray-500 dark:text-gray-400">
+                  Raw input
+                </h2>
+                <p className="min-h-[120px] flex-1 whitespace-pre-wrap text-sm text-gray-800 dark:text-gray-200">
+                  {detail.raw_input}
+                </p>
+              </section>
+            </div>
+
+            <section className="flex min-h-[min(420px,calc(100svh-10rem))] min-w-0 flex-col rounded-xl border border-gray-200 bg-gray-50 dark:border-gray-700 dark:bg-gray-900/80">
+              <div className="shrink-0 border-b border-gray-200 px-4 py-3 dark:border-gray-700">
+                <h2 className="text-sm font-semibold text-gray-800 dark:text-gray-200">
+                  Litigation Brief Output
+                </h2>
+              </div>
+              <div className="min-h-0 flex-1 overflow-y-auto">
+                <PipelineMarkdownPanel
+                  sections={sections}
+                  emptyMessage="No Litigation Brief to show."
+                />
+              </div>
             </section>
           </div>
 
-          <section className="flex min-h-[min(420px,calc(100svh-10rem))] min-w-0 flex-col rounded-xl border border-gray-200 bg-gray-50 dark:border-gray-700 dark:bg-gray-900/80">
-            <div className="shrink-0 border-b border-gray-200 px-4 py-3 dark:border-gray-700">
-              <h2 className="text-sm font-semibold text-gray-800 dark:text-gray-200">
-                Litigation Brief Output
-              </h2>
-            </div>
-            <div className="min-h-0 flex-1 overflow-y-auto">
-              <PipelineMarkdownPanel
-                sections={sections}
-                emptyMessage="No Litigation Brief to show."
-              />
-            </div>
-          </section>
-        </div>
+          {detail.status === "COMPLETED" && (
+            <ChatPanel caseId={id} />
+          )}
+        </>
       ) : null}
     </div>
   );

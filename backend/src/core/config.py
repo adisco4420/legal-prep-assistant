@@ -31,6 +31,8 @@ class Settings(BaseSettings):
     # Per-step wall-clock timeout in seconds.  Keeps a hung OpenAI call from
     # stalling the SSE stream indefinitely.
     agent_step_timeout_seconds: int = 120
+    # Maximum completion tokens for chat replies.
+    chat_max_tokens: int = 1024
 
 
 settings = Settings()

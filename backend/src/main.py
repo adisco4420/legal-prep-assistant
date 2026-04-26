@@ -15,7 +15,7 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
-from src.api import routes_analyze, routes_auth, routes_cases
+from src.api import routes_analyze, routes_auth, routes_cases, routes_chat
 from src.core.config import settings
 from src.core.logging import configure_logging, get_logger
 from src.database.session import init_db
@@ -71,6 +71,7 @@ async def _unhandled_exception_handler(request: Request, exc: Exception) -> JSON
 
 app.include_router(routes_analyze.router, prefix="/api/v1", tags=["analyze"])
 app.include_router(routes_cases.router, prefix="/api/v1/cases", tags=["cases"])
+app.include_router(routes_chat.router, prefix="/api/v1/cases", tags=["chat"])
 app.include_router(routes_auth.router, prefix="/api/v1/me", tags=["auth"])
 
 

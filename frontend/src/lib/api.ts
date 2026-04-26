@@ -193,3 +193,110 @@ export async function getCase(
   }
   return res.json() as Promise<HistoryDetail>;
 }
+
+// ── Chat ──────────────────────────────────────────────────────────────────────
+
+export type ChatMessage = {
+  id: string;
+  role: "user" | "assistant";
+  content: string;
+  created_at: string;
+};
+
+export type SseChatToken = { type: "chat_token"; content: string };
+export type SseChatComplete = { type: "chat_complete" };
+export type SseChatSaved = { type: "chat_saved"; message_id: string };
+export type SseChatError = { type: "error"; detail: string };
+export type SseChatPayload =
+  | SseChatToken
+  | SseChatComplete
+  | SseChatSaved
+  | SseChatError;
+
+export async function getChatMessages(
+  caseId: string,
+  userId: string | undefined,
+  token: string | null,
+): Promise<ChatMessage[]> {
+  const res = await fetch(`${apiBaseUrl}/api/v1/cases/${caseId}/chat`, {
+    headers: {
+      ...(userId ? { "X-User-Id": userId } : {}),
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    },
+    cache: "no-store",
+  });
+  if (!res.ok) {
+    throw new Error(await res.text().catch(() => `HTTP ${res.status}`));
+  }
+  return res.json() as Promise<ChatMessage[]>;
+}
+
+export async function postChatMessage(
+  caseId: string,
+  content: string,
+  userId: string | undefined,
+  token: string | null,
+  signal: AbortSignal,
+  onToken: (chunk: string) => void,
+  onSaved: (messageId: string) => void,
+  onError: (message: string) => void,
+): Promise<void> {
+  const res = await fetch(`${apiBaseUrl}/api/v1/cases/${caseId}/chat`, {
+    method: "POST",
+    signal,
+    headers: {
+      "Content-Type": "application/json",
+      ...(userId ? { "X-User-Id": userId } : {}),
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    },
+    body: JSON.stringify({ content }),
+  });
+
+  if (!res.ok) {
+    const text = await res.text().catch(() => "");
+    onError(text || `Request failed (${res.status})`);
+    return;
+  }
+
+  const reader = res.body?.getReader();
+  if (!reader) {
+    onError("No response body");
+    return;
+  }
+
+  const decoder = new TextDecoder();
+  let buffer = "";
+
+  const parseSseBlock = (block: string) => {
+    for (const line of block.split("\n")) {
+      const trimmed = line.trim();
+      if (!trimmed.startsWith("data:")) continue;
+      const json = trimmed.slice(5).trim();
+      if (!json) continue;
+      try {
+        const payload = JSON.parse(json) as SseChatPayload;
+        if (payload.type === "chat_token") onToken(payload.content);
+        else if (payload.type === "chat_saved") onSaved(payload.message_id);
+        else if (payload.type === "error") onError(payload.detail);
+      } catch {
+        onError("Invalid SSE payload");
+      }
+    }
+  };
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (value) buffer += decoder.decode(value, { stream: true });
+      const parts = buffer.split("\n\n");
+      buffer = parts.pop() ?? "";
+      for (const block of parts) parseSseBlock(block);
+      if (done) {
+        if (buffer.trim()) parseSseBlock(buffer);
+        break;
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+}

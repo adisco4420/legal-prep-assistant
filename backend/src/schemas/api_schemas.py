@@ -60,3 +60,26 @@ class HistoryDetail(BaseModel):
 class CurrentUser(BaseModel):
     user_id: str
     email: str | None = None
+
+
+class ChatMessageIn(BaseModel):
+    content: str
+
+    @field_validator("content")
+    @classmethod
+    def not_blank(cls, v: str) -> str:
+        t = v.strip()
+        if not t:
+            raise ValueError("message content must not be blank")
+        if len(t) > 8000:
+            raise ValueError("message too long (max 8000 chars)")
+        return t
+
+
+class ChatMessageOut(BaseModel):
+    model_config = {"from_attributes": True}
+
+    id: str
+    role: str
+    content: str
+    created_at: datetime

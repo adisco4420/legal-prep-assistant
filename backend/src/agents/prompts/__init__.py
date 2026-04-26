@@ -1,3 +1,4 @@
+from src.agents.prompts.chat import SYSTEM_PROMPT as CHAT_PROMPT
 from src.agents.prompts.drafting import SYSTEM_PROMPT as DRAFTING_PROMPT
 from src.agents.prompts.extraction import (
     FEW_SHOT_ASSISTANT,
@@ -20,4 +21,5 @@ __all__ = [
     "STRATEGY_PROMPT",
     "DRAFTING_PROMPT",
     "QA_PROMPT",
+    "CHAT_PROMPT",
 ]
